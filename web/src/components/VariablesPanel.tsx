@@ -5,6 +5,7 @@ import { IconReload } from "./Icons";
 interface VariablesPanelProps {
   placeholders: Placeholder[];
   values: Record<string, string>;
+  live: boolean;
   onChange: (name: string, value: string) => void;
   onReset: () => void;
 }
@@ -26,13 +27,15 @@ function fieldId(name: string): string {
   return `field-${name.replace(/[^A-Za-z0-9_-]/g, "_")}`;
 }
 
-export default function VariablesPanel({ placeholders, values, onChange, onReset }: VariablesPanelProps) {
+export default function VariablesPanel({ placeholders, values, live, onChange, onReset }: VariablesPanelProps) {
   return (
     <div className="variables-panel">
       <div className="panel-intro">
         <p>
-          Every <code>{"${…}"}</code> placeholder in the template gets a value here. Edits re-render every
-          selected client automatically.
+          Every <code>{"${…}"}</code> placeholder in the template gets a value here.{" "}
+          {live
+            ? "Edits re-render every selected client automatically."
+            : "Live updates are off — edits are applied when you click Update preview."}
         </p>
         <button type="button" className="btn btn-ghost btn-small" onClick={onReset} title="Restore the sample values from templates/values.json">
           <IconReload size={13} />

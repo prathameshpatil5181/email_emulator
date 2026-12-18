@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { ApiError, api } from "./api";
 import type { Computer, Placeholder, RenderOptions, RenderState, StateResponse } from "./types";
-import { loadStoredOptions, loadStoredValues, saveStoredOptions, saveStoredValues } from "./storage";
+import {
+  loadStoredLive,
+  loadStoredOptions,
+  loadStoredSidebarWidth,
+  loadStoredValues,
+  saveStoredLive,
+  saveStoredOptions,
+  saveStoredSidebarWidth,
+  saveStoredValues,
+} from "./storage";
 import TemplateEditor from "./components/TemplateEditor";
 import VariablesPanel from "./components/VariablesPanel";
 import Toolbar from "./components/Toolbar";
@@ -31,6 +41,32 @@ interface PendingDisk {
   revision: number;
 }
 
+const DEFAULT_SIDEBAR_WIDTH = 400;
+const MIN_SIDEBAR_WIDTH = 280;
+const MIN_PREVIEW_WIDTH = 360;
+const RESIZER_WIDTH = 7;
+
+function clampSidebarWidth(width: number): number {
+  const max = Math.max(MIN_SIDEBAR_WIDTH, window.innerWidth - MIN_PREVIEW_WIDTH - RESIZER_WIDTH);
+  return Math.round(Math.min(Math.max(width, MIN_SIDEBAR_WIDTH), max));
+}
+
+// Signature of everything that affects rendered previews. Empty values are left
+// out because the server treats a missing value and an empty value the same.
+function renderSignature(template: string, values: Record<string, string>, options: RenderOptions): string {
+  const entries = Object.keys(values)
+    .sort()
+    .map((key) => [key, values[key]] as const)
+    .filter(([, value]) => value !== "");
+  return JSON.stringify([template, entries, options.clients, options.dark, options.computers]);
+}
+
+interface DragState {
+  startX: number;
+  startWidth: number;
+  width: number;
+}
+
 function orderByCatalog(ids: Iterable<string>, groups: StateResponse["clientGroups"] | undefined): string[] {
   if (!groups) return [...new Set(ids)];
   const set = new Set(ids);
@@ -56,12 +92,21 @@ export default function App() {
   const [render, setRender] = useState<RenderState>(EMPTY_RENDER);
   const [checksOpen, setChecksOpen] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState(
+    () => loadStoredSidebarWidth() ?? DEFAULT_SIDEBAR_WIDTH,
+  );
+  const [live, setLive] = useState(() => loadStoredLive());
+  const [renderRequest, setRenderRequest] = useState(0);
+  const [resizing, setResizing] = useState(false);
 
   const templateRef = useRef(template);
   const diskTemplateRef = useRef(diskTemplate);
   const pendingDiskRef = useRef(pendingDisk);
   const lastPutTemplateRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const appRef = useRef<HTMLDivElement>(null);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  const dragRef = useRef<DragState | null>(null);
 
   useEffect(() => {
     templateRef.current = template;
@@ -166,6 +211,20 @@ export default function App() {
     if (boot) saveStoredOptions(options);
   }, [boot, options]);
 
+  // Apply the sidebar width and remember it in this browser.
+  useEffect(() => {
+    sidebarWidthRef.current = sidebarWidth;
+    appRef.current?.style.setProperty("--sidebar-width", `${sidebarWidth}px`);
+  }, [sidebarWidth, boot]);
+
+  useEffect(() => {
+    saveStoredSidebarWidth(sidebarWidth);
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    saveStoredLive(live);
+  }, [live]);
+
   const applyPlaceholders = useCallback(
     (list: Placeholder[]) => {
       setPlaceholders(list);
@@ -186,13 +245,16 @@ export default function App() {
   );
 
   // -------------------------------------------------------------------------
-  // Live render (debounced, latest request wins, previous previews stay on screen)
+  // Preview render (live-debounced or manual, latest request wins, previous
+  // previews stay on screen)
   // -------------------------------------------------------------------------
 
   const renderSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const hasRenderedRef = useRef(false);
   const mountedRef = useRef(true);
+  const lastHandledRenderRequestRef = useRef(0);
+  const renderedSignatureRef = useRef<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -204,8 +266,15 @@ export default function App() {
 
   useEffect(() => {
     if (!boot) return;
+    const manual = renderRequest !== lastHandledRenderRequestRef.current;
+    const initial = !hasRenderedRef.current;
+    // When live updates are off, only an explicit render request (or the first
+    // load) triggers a request; edits stay pending until "Update preview".
+    if (!live && !manual && !initial) return;
+    lastHandledRenderRequestRef.current = renderRequest;
+    const signature = renderSignature(template, values, options);
     const seq = ++renderSeqRef.current;
-    const delay = hasRenderedRef.current ? 260 : 0;
+    const delay = manual || initial ? 0 : 260;
     hasRenderedRef.current = true;
 
     const timer = window.setTimeout(async () => {
@@ -235,6 +304,7 @@ export default function App() {
         );
         if (!mountedRef.current || seq !== renderSeqRef.current) return;
         if ("superseded" in response) return;
+        renderedSignatureRef.current = signature;
         setRender({
           status: "ready",
           previews: response.previews,
@@ -263,7 +333,7 @@ export default function App() {
     }, delay);
 
     return () => window.clearTimeout(timer);
-  }, [boot, template, values, options, applyPlaceholders]);
+  }, [boot, template, values, options, live, renderRequest, applyPlaceholders]);
 
   // -------------------------------------------------------------------------
   // WebSocket: template file changes from the IDE
@@ -397,6 +467,68 @@ export default function App() {
     });
   }, []);
 
+  const toggleLive = useCallback(() => {
+    setLive((prev) => !prev);
+  }, []);
+
+  const requestRender = useCallback(() => {
+    setRenderRequest((n) => n + 1);
+  }, []);
+
+  // Dragging the boundary between the editor sidebar and the preview area.
+  const handleResizeStart = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    const current = clampSidebarWidth(sidebarWidthRef.current);
+    dragRef.current = { startX: event.clientX, startWidth: current, width: current };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setResizing(true);
+  }, []);
+
+  const handleResizeMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const next = clampSidebarWidth(drag.startWidth + (event.clientX - drag.startX));
+    drag.width = next;
+    appRef.current?.style.setProperty("--sidebar-width", `${next}px`);
+  }, []);
+
+  const endResize = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    setSidebarWidth(drag.width);
+    setResizing(false);
+  }, []);
+
+  const nudgeSidebarWidth = useCallback((delta: number) => {
+    setSidebarWidth((prev) => clampSidebarWidth(prev + delta));
+  }, []);
+
+  const resetSidebarWidth = useCallback(() => {
+    setSidebarWidth(clampSidebarWidth(DEFAULT_SIDEBAR_WIDTH));
+  }, []);
+
+  const handleResizerKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      const step = event.shiftKey ? 48 : 16;
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        nudgeSidebarWidth(-step);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        nudgeSidebarWidth(step);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        resetSidebarWidth();
+      }
+    },
+    [nudgeSidebarWidth, resetSidebarWidth],
+  );
+
   const handleSave = useCallback(async () => {
     if (saving) return;
     setSaving(true);
@@ -492,9 +624,11 @@ export default function App() {
     render.diagnostics.filter((d) => d.severity === "warning").length + (render.missing.length > 0 ? 1 : 0);
   const checksCount = render.diagnostics.length + (render.missing.length > 0 ? 1 : 0);
   const updating = render.status === "rendering" && render.previews.length > 0;
+  const stale = !live && renderSignature(template, values, options) !== renderedSignatureRef.current;
+  const maxSidebarWidth = Math.max(MIN_SIDEBAR_WIDTH, window.innerWidth - MIN_PREVIEW_WIDTH - RESIZER_WIDTH);
 
   return (
-    <div className="app">
+    <div className={`app${resizing ? " is-resizing" : ""}`} ref={appRef}>
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-mark">
@@ -572,7 +706,9 @@ export default function App() {
                   <>
                     <span className="status-dot warn" aria-hidden="true" />
                     <span>Unsaved edits</span>
-                    <span className="muted">· previews update live</span>
+                    <span className="muted">
+                      · {live ? "previews update live" : "preview updates are manual"}
+                    </span>
                   </>
                 ) : (
                   <>
@@ -607,12 +743,33 @@ export default function App() {
             <VariablesPanel
               placeholders={placeholders}
               values={values}
+              live={live}
               onChange={handleValueChange}
               onReset={handleResetValues}
             />
           </div>
         )}
       </aside>
+
+      <div
+        className="resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize template editor and preview"
+        aria-valuenow={Math.round(sidebarWidth)}
+        aria-valuemin={MIN_SIDEBAR_WIDTH}
+        aria-valuemax={maxSidebarWidth}
+        tabIndex={0}
+        title="Drag to resize the editor and preview · double-click to reset · arrow keys to nudge"
+        onPointerDown={handleResizeStart}
+        onPointerMove={handleResizeMove}
+        onPointerUp={endResize}
+        onPointerCancel={endResize}
+        onKeyDown={handleResizerKeyDown}
+        onDoubleClick={resetSidebarWidth}
+      >
+        <span className="resizer-grip" aria-hidden="true" />
+      </div>
 
       <main className="main">
         <Toolbar
@@ -630,6 +787,10 @@ export default function App() {
           diagnosticsCount={checksCount}
           warningsCount={warningsCount}
           onOpenChecks={() => setChecksOpen(true)}
+          live={live}
+          stale={stale}
+          onToggleLive={toggleLive}
+          onRequestRender={requestRender}
         />
 
         {render.status === "rendering" && (
@@ -639,6 +800,18 @@ export default function App() {
         )}
 
         <div className="main-scroll">
+          {stale && !live && render.status === "ready" && (
+            <div className="stale-banner" role="status">
+              <IconWarning size={17} />
+              <div className="stale-banner-text">
+                <strong>Preview is out of date</strong>
+                <span>Live updates are off. Click Update preview to apply your changes.</span>
+              </div>
+              <button type="button" className="btn btn-primary btn-small" onClick={requestRender}>
+                <IconReload size={14} /> Update preview
+              </button>
+            </div>
+          )}
           {render.error && (
             <div className="error-banner" role="alert">
               <IconWarning size={18} />
