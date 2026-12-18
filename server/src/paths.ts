@@ -9,7 +9,9 @@ export const TEMPLATE_PATH = process.env.TEMPLATE_PATH
   ? path.resolve(process.env.TEMPLATE_PATH)
   : path.join(ROOT_DIR, "templates", "payment-email.ftl");
 
-export const VALUES_PATH = path.join(ROOT_DIR, "templates", "values.json");
+export const VALUES_PATH = process.env.VALUES_PATH
+  ? path.resolve(process.env.VALUES_PATH)
+  : path.join(ROOT_DIR, "templates", "values.json");
 
 export const WEB_DIST = path.join(ROOT_DIR, "dist", "web");
 
